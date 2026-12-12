@@ -5,6 +5,8 @@ TG = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 GK = os.environ.get("GEMINI_API_KEY", "").strip()
 MODEL = os.environ.get("VISION_MODEL", "gemini-3.5-flash-lite")
 VOICE = os.environ.get("VOICE", "ml-IN-MidhunNeural")
+TTS = os.environ.get("TTS_MODEL", "gemini-3.8-flash-lite-tts")
+EVOICE = os.environ.get("EVOICE", "en-IN-NeerjaNeural")
 RATE = os.environ.get("SPEECH_RATE", "-8%")
 API = "https://api.telegram.org/bot{}/{}"
 
@@ -31,6 +33,8 @@ HELLO = (
     "2. അതേ കാര്യം മലയാളം ശബ്ദസന്ദേശമായി"
 )
 SORRY = "ക്ഷമിക്കണം, ഈ ഫോട്ടോ വായിക്കാൻ കഴിഞ്ഞില്ല. വീണ്ടും ഒന്ന് അയച്ചു നോക്കൂ."
+
+ASK_LANG = "ഏത് ഭാഷയിൽ വേണം?"
 
 def call(method, params=None, timeout=60):
     data = urllib.parse.urlencode(params or {}).encode()
@@ -117,26 +121,46 @@ def _in_thread(fn):
         raise box["err"]
     return box.get("ok")
 
-def speak(text, out):
+def speak(text, workdir, lang="ml"):
     text = re.sub(r"[*_#`~>|\[\]]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()[:1200]
     try:
+        from google import genai
+
+        client = genai.Client(api_key=GK, http_options={"api_version": "v1beta"})
+        it = client.interactions.create(
+            model=TTS,
+            input=[{"type": "user_input", "content": [{"type": "text", "text": text}]}],
+            response_format={"type": "audio"},
+            generation_config={"speech_config": [{"voice": "Kore"}]},
+        )
+        data = base64.b64decode(it.output_audio.data)
+        if len(data) > 4000:
+            p = os.path.join(workdir, "g.wav")
+            with open(p, "wb") as f:
+                f.write(data)
+            return p, "wav"
+    except Exception as e:
+        print("gemini tts failed", repr(e))
+    p = os.path.join(workdir, "e.mp3")
+    try:
         import asyncio, edge_tts
 
+        voice = EVOICE if lang == "en" else VOICE
+
         async def go():
-            await edge_tts.Communicate(text, VOICE, rate=RATE).save(out)
+            await edge_tts.Communicate(text, voice, rate=RATE).save(p)
 
         _in_thread(lambda: asyncio.run(go()))
-        if os.path.getsize(out) > 2000:
-            return
+        if os.path.getsize(p) > 2000:
+            return p, "mp3"
     except Exception as e:
         print("edge-tts failed", repr(e))
     from gtts import gTTS
-    gTTS(text=text, lang="ml").save(out)
+    gTTS(text=text, lang=("en" if lang == "en" else "ml")).save(p)
+    return p, "mp3"
 
-def send_voice(chat, path, reply=None):
-    with open(path, "rb") as f:
-        audio = f.read()
+def upload(chat, audio, method, field, fname, mime, reply=None):
     b = "----bot" + uuid.uuid4().hex
     body = bytearray()
     fields = {"chat_id": chat}
@@ -144,14 +168,36 @@ def send_voice(chat, path, reply=None):
         fields["reply_to_message_id"] = reply
     for k, v in fields.items():
         body += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (b, k, v)).encode()
-    body += ('--%s\r\nContent-Disposition: form-data; name="voice"; filename="r.mp3"\r\nContent-Type: audio/mpeg\r\n\r\n' % b).encode()
+    body += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\nContent-Type: %s\r\n\r\n' % (b, field, fname, mime)).encode()
     body += audio + ("\r\n--%s--\r\n" % b).encode()
-    req = urllib.request.Request(API.format(TG, "sendVoice"), data=bytes(body),
+    req = urllib.request.Request(API.format(TG, method), data=bytes(body),
                                  headers={"Content-Type": "multipart/form-data; boundary=" + b})
     with urllib.request.urlopen(req, timeout=120) as r:
         out = json.loads(r.read().decode())
     if not out.get("ok"):
         raise RuntimeError(out.get("description"))
+
+def send_voice(chat, path, kind, reply=None):
+    with open(path, "rb") as f:
+        audio = f.read()
+    if kind == "wav":
+        try:
+            upload(chat, audio, "sendVoice", "voice", "r.wav", "audio/wav", reply)
+            return
+        except Exception as e:
+            print("sendVoice wav failed", repr(e))
+        upload(chat, audio, "sendAudio", "audio", "r.wav", "audio/wav", reply)
+        return
+    upload(chat, audio, "sendVoice", "voice", "r.mp3", "audio/mpeg", reply)
+
+def pick_photo(msg):
+    photos = msg.get("photo") or []
+    doc = msg.get("document") or {}
+    if photos:
+        return photos[-1].get("file_id")
+    if (doc.get("mime_type") or "").startswith("image/"):
+        return doc.get("file_id")
+    return None
 
 def handle(upd):
     msg = upd.get("message") or {}
@@ -162,28 +208,49 @@ def handle(upd):
     txt = (msg.get("text") or "").strip()
     if txt.startswith("/start"):
         return say(chat, HELLO)
-    photos = msg.get("photo") or []
-    doc = msg.get("document") or {}
-    if photos:
-        fid = photos[-1].get("file_id")
-    elif (doc.get("mime_type") or "").startswith("image/"):
-        fid = doc.get("file_id")
-    else:
+    if not pick_photo(msg):
         return
+    try:
+        call("sendMessage", {
+            "chat_id": chat,
+            "text": ASK_LANG,
+            "reply_to_message_id": mid,
+            "reply_markup": json.dumps({"inline_keyboard": [[
+                {"text": "English", "callback_data": "en"},
+                {"text": "മലയാളം", "callback_data": "ml"},
+            ]]})
+        })
+    except Exception as e:
+        print("ask failed", repr(e))
+
+def handle_callback(cq):
+    data = cq.get("data") or ""
+    lang = "ml" if data.startswith("ml") else "en"
+    try:
+        call("answerCallbackQuery", {"callback_query_id": cq.get("id")})
+    except Exception as e:
+        print("answer failed", repr(e))
+    msg = cq.get("message") or {}
+    chat = (msg.get("chat") or {}).get("id")
+    orig = msg.get("reply_to_message") or {}
+    fid = pick_photo(orig)
+    if not chat or not fid:
+        return
+    mid = orig.get("message_id")
     typing(chat)
     try:
-        data, mime = get_file(fid)
-        en, ml = describe(data, mime)
+        raw, mime = get_file(fid)
+        en, ml = describe(raw, mime)
     except Exception as e:
         print("describe failed", repr(e))
         return say(chat, SORRY, reply=mid)
-    say(chat, en, reply=mid)
+    text = en if lang == "en" else ml
+    say(chat, text, reply=mid)
     typing(chat)
     with tempfile.TemporaryDirectory() as d:
-        p = os.path.join(d, "r.mp3")
         try:
-            speak(ml, p)
-            send_voice(chat, p, reply=mid)
+            path, kind = speak(text, d, lang)
+            send_voice(chat, path, kind, reply=mid)
         except Exception as e:
             print("voice failed", repr(e))
 
@@ -195,11 +262,14 @@ def home():
         return "Keys missing.", 500
     return "Photo bot is running."
 
-
 @app.post("/")
 def hook():
+    upd = request.get_json(force=True, silent=True) or {}
     try:
-        handle(request.get_json(force=True, silent=True) or {})
+        if upd.get("callback_query"):
+            handle_callback(upd["callback_query"])
+        else:
+            handle(upd)
     except Exception as e:
         print("crashed", repr(e))
     return "ok"
