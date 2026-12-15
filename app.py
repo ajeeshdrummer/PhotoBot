@@ -13,7 +13,7 @@ KVOICE = os.environ.get("KVOICE", "kn-IN-GaganNeural")
 TEVOICE = os.environ.get("TEVOICE", "te-IN-MohanNeural")
 RATE = os.environ.get("SPEECH_RATE", "-8%")
 API = "https://api.telegram.org/bot{}/{}"
-VERSION = "v2 lang-detect"
+VERSION = "v2.1 lang-detect"
 
 LIMIT = int(os.environ.get("DAILY_PHOTO_LIMIT", "30"))
 CONTACT = "https://wa.me/919633997151"
