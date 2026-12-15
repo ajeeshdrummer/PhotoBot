@@ -334,12 +334,21 @@ def get_file(file_id):
 def gen(system, ask):
     from google import genai
     client = genai.Client(api_key=GK)
-    it = client.interactions.create(
-        model=MODEL,
-        system_instruction=system,
-        input=[{"type": "text", "text": ask}],
-        store=False,
-    )
+    try:
+        it = client.interactions.create(
+            model=MODEL,
+            system_instruction=system,
+            input=[{"type": "text", "text": ask}],
+            store=False,
+        )
+    except Exception as e:
+        print("text call shape 1 failed, retrying", repr(e))
+        it = client.interactions.create(
+            model=MODEL,
+            system_instruction=system,
+            input=[{"type": "user_input", "content": [{"type": "text", "text": ask}]}],
+            store=False,
+        )
     text = (it.output_text or "").strip()
     if not text:
         raise RuntimeError("empty")
